@@ -3,11 +3,12 @@ import os
 from pathlib import Path
 import uuid
 import math
-from typing import List
+from typing import List, Optional
 import fitz  # PyMuPDF
 from sentence_transformers import SentenceTransformer
 from qdrant_client import QdrantClient
 from qdrant_client.models import VectorParams, Distance, PointStruct
+import tiktoken
 
 # CONFIG (can be overridden by env or caller)
 DEFAULT_EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
@@ -25,23 +26,60 @@ def get_model(model_name: str = DEFAULT_EMBED_MODEL) -> SentenceTransformer:
         _model = SentenceTransformer(model_name)
     return _model
 
-def get_qdrant_client(url: str = DEFAULT_QDRANT_URL, api_key: str = DEFAULT_QDRANT_API_KEY) -> QdrantClient:
+def get_qdrant_client(url: str = DEFAULT_QDRANT_URL, api_key: Optional[str] = DEFAULT_QDRANT_API_KEY) -> QdrantClient:
     if api_key:
         return QdrantClient(url=url, api_key=api_key)
     return QdrantClient(url=url)
 
 def read_pdf(file_path: str) -> str:
     """Extract text from PDF file using PyMuPDF."""
-    text_parts = []
-    doc = fitz.open(file_path)
-    for page in doc:
-        text_parts.append(page.get_text("text"))
-    return "\n".join(text_parts).strip()
+    try:
+        text_parts = []
+        doc = fitz.open(file_path)
+        for page in doc:
+            text_parts.append(page.get_text("text"))
+        return "\n".join(text_parts).strip()
+    except Exception as e:
+        print(f"Error reading PDF {file_path}: {e}")
+        raise
 
-def chunk_text(text: str, chunk_size: int = 800, overlap: int = 128) -> List[str]:
+def chunk_text_by_tokens(text: str, chunk_size: int = 200, overlap: int = 20, model_name: str = "cl100k_base") -> List[str]:
     """
-    Chunk text into overlapping chunks.
-    chunk_size and overlap are measured in characters (good heuristic).
+    Chunk text into overlapping chunks based on tokens for better semantic coherence.
+    """
+    if not text:
+        return []
+    
+    # Initialize the tokenizer
+    try:
+        encoding = tiktoken.get_encoding(model_name)
+    except Exception:
+        # Fallback to character-based chunking if tokenizer is not available
+        print("Warning: Tokenizer not available, falling back to character-based chunking")
+        return chunk_text_by_chars(text, chunk_size * 4, overlap * 4)  # Approximate 4 chars per token
+    
+    # Encode the text into tokens
+    tokens = encoding.encode(text)
+    chunks = []
+    
+    # Create chunks of tokens
+    for i in range(0, len(tokens), chunk_size - overlap):
+        # Get the token slice
+        token_chunk = tokens[i:i + chunk_size]
+        # Decode back to text
+        text_chunk = encoding.decode(token_chunk)
+        if text_chunk.strip():
+            chunks.append(text_chunk.strip())
+        
+        # Break if we've reached the end
+        if i + chunk_size >= len(tokens):
+            break
+    
+    return chunks
+
+def chunk_text_by_chars(text: str, chunk_size: int = 800, overlap: int = 128) -> List[str]:
+    """
+    Original character-based chunking as fallback.
     """
     if not text:
         return []
@@ -56,6 +94,18 @@ def chunk_text(text: str, chunk_size: int = 800, overlap: int = 128) -> List[str
         start += chunk_size - overlap
     return chunks
 
+def chunk_text(text: str, chunk_size: int = 800, overlap: int = 128) -> List[str]:
+    """
+    Chunk text into overlapping chunks.
+    Uses token-based chunking for better semantic coherence.
+    """
+    # Try token-based chunking first
+    token_chunks = chunk_text_by_tokens(text, chunk_size // 4, overlap // 4)  # Approximate 4 chars per token
+    if token_chunks:
+        return token_chunks
+    # Fallback to character-based chunking
+    return chunk_text_by_chars(text, chunk_size, overlap)
+
 def ensure_collection(client: QdrantClient, collection_name: str, vector_size: int):
     """Create or recreate collection if needed. Uses cosine distance."""
     print(f"Ensuring collection '{collection_name}' exists with vector size {vector_size}")
@@ -69,8 +119,9 @@ def ensure_collection(client: QdrantClient, collection_name: str, vector_size: i
                 collection_name=collection_name,
                 vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
             )
-    except Exception:
+    except Exception as e:
         # Not found or other; create
+        print(f"Error checking/recreating collection: {e}")
         client.recreate_collection(
             collection_name=collection_name,
             vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
@@ -80,7 +131,7 @@ def ensure_collection(client: QdrantClient, collection_name: str, vector_size: i
 def create_embeddings(
     pdf_dir: str,
     qdrant_url: str = DEFAULT_QDRANT_URL,
-    qdrant_api_key: str = DEFAULT_QDRANT_API_KEY,
+    qdrant_api_key: Optional[str] = DEFAULT_QDRANT_API_KEY,
     collection_name: str = DEFAULT_COLLECTION,
     embed_model_name: str = DEFAULT_EMBED_MODEL,
     chunk_size: int = 800,
@@ -90,13 +141,21 @@ def create_embeddings(
     """
     Walk pdf_dir (recursively), read PDFs, chunk them, embed each chunk and upsert to Qdrant in batches.
     """
-    model = get_model(embed_model_name)
-    client = get_qdrant_client(qdrant_url, qdrant_api_key)
-    vector_dim = model.get_sentence_embedding_dimension()
-    ensure_collection(client, collection_name, vector_dim)
+    try:
+        model = get_model(embed_model_name)
+        client = get_qdrant_client(qdrant_url, qdrant_api_key)
+        vector_dim = model.get_sentence_embedding_dimension()
+        ensure_collection(client, collection_name, vector_dim)
+    except Exception as e:
+        print(f"Error initializing model or Qdrant client: {e}")
+        return
 
     # ✅ recursively collect PDFs
-    pdf_files = list(Path(pdf_dir).rglob("*.pdf"))
+    try:
+        pdf_files = list(Path(pdf_dir).rglob("*.pdf"))
+    except Exception as e:
+        print(f"Error scanning PDF directory {pdf_dir}: {e}")
+        return
 
     total_chunks = 0
     points_batch = []
@@ -115,33 +174,40 @@ def create_embeddings(
         print(f"  → {len(chunks)} chunks")
         total_chunks += len(chunks)
 
-        for i in range(0, len(chunks), 32):
-            sub = chunks[i:i+32]
-            vectors = model.encode(sub, show_progress_bar=False)
-            for chunk_text_, vector in zip(sub, vectors):
-                pts = PointStruct(
-                    id=str(uuid.uuid4()),
-                    vector=vector.tolist() if hasattr(vector, "tolist") else list(vector),
-                    payload={
-                        "content": chunk_text_,
-                        "file": filename,
-                        "path": rel_path,   # ✅ store relative folder path also
-                    },
-                )
-                points_batch.append(pts)
+        # Use the configurable batch_size parameter instead of fixed 32
+        for i in range(0, len(chunks), batch_size):
+            sub = chunks[i:i+batch_size]
+            try:
+                vectors = model.encode(sub, show_progress_bar=False)
+                for chunk_text_, vector in zip(sub, vectors):
+                    pts = PointStruct(
+                        id=str(uuid.uuid4()),
+                        vector=vector.tolist() if hasattr(vector, "tolist") else list(vector),
+                        payload={
+                            "content": chunk_text_,
+                            "file": filename,
+                            "path": rel_path,   # ✅ store relative folder path also
+                        },
+                    )
+                    points_batch.append(pts)
 
-            if len(points_batch) >= batch_size:
-                client.upsert(collection_name=collection_name, points=points_batch)
-                print(f"  Upserted batch of {len(points_batch)} points")
-                points_batch = []
+                if len(points_batch) >= batch_size:
+                    try:
+                        client.upsert(collection_name=collection_name, points=points_batch)
+                        print(f"  Upserted batch of {len(points_batch)} points")
+                        points_batch = []
+                    except Exception as e:
+                        print(f"  ⚠️ Error upserting batch: {e}")
+            except Exception as e:
+                print(f"  ⚠️ Error encoding/embedding chunks: {e}")
+                continue
 
+    # Upload any remaining points
     if points_batch:
-        client.upsert(collection_name=collection_name, points=points_batch)
-        print(f"Upserted final batch of {len(points_batch)} points")
+        try:
+            client.upsert(collection_name=collection_name, points=points_batch)
+            print(f"Upserted final batch of {len(points_batch)} points")
+        except Exception as e:
+            print(f"  ⚠️ Error upserting final batch: {e}")
 
     print(f"Done. Total PDFs processed: {len(pdf_files)}. Total chunks approx: {total_chunks}")
-
-
-
-
-

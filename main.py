@@ -5,7 +5,7 @@ from embeddings import create_embeddings
 
 def parse_args():
     ap = argparse.ArgumentParser(description="Create embeddings from PDFs and upload to Qdrant")
-    ap.add_argument("--pdf-dir", type=str, default=os.getenv("PDF_DIR", r"C:\Users\abc1\Documents\Datasets"))
+    ap.add_argument("--pdf-dir", type=str, default=os.getenv("PDF_DIR", "./pdfs"))
     ap.add_argument("--qdrant-url", type=str, default=os.getenv("QDRANT_URL", "http://localhost:6333"))
     ap.add_argument("--qdrant-api-key", type=str, default=os.getenv("QDRANT_API_KEY", None))
     ap.add_argument("--collection", type=str, default=os.getenv("QDRANT_COLLECTION", "documents"))

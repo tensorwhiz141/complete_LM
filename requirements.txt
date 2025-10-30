@@ -3,8 +3,8 @@ qdrant-client
 pymupdf
 streamlit
 tqdm
-PyMuPDF
 python-dotenv
+tiktoken
 # optional for LLM generation:
 langchain-groq  # only if you will call Groq LLM
 fastapi

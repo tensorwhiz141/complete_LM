@@ -504,16 +504,21 @@ model = SentenceTransformer(EMBED_MODEL)
 client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY) if QDRANT_API_KEY else QdrantClient(url=QDRANT_URL)
 groq_client = ChatGroq(api_key=GROQ_API_KEY, model_name="llama-3.3-70b-versatile") if GROQ_API_KEY else None
 
-# MongoDB setup
-mongo_client = MongoClient(MONGO_URI)
-db = mongo_client["LM"]  # explicit database name
-history_collection = db["chat_history"]
+# MongoDB setup with error handling
+try:
+    mongo_client = MongoClient(MONGO_URI)
+    db = mongo_client["LM"]  # explicit database name
+    history_collection = db["chat_history"]
+except Exception as e:
+    print(f"MongoDB connection error: {e}")
+    mongo_client = None
+    history_collection = None
 
 # FastAPI app
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:8000", "http://127.0.0.1:8000"],  # Restricted for security
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -531,34 +536,47 @@ class HistoryItem(BaseModel):
 
 # RAG functions
 def retrieve_docs(query: str, k: int = 5) -> List[dict]:
-    vec = model.encode(query).tolist()
-    results = client.query_points(collection_name=COLLECTION_NAME, query=vec, limit=k).points
-    docs = []
-    for r in results:
-        docs.append({
-            "content": r.payload.get("content"),
-            "file": r.payload.get("file"),
-            "score": getattr(r, "score", None)
-        })
-    return docs
+    try:
+        vec = model.encode(query).tolist()
+        results = client.query_points(collection_name=COLLECTION_NAME, query=vec, limit=k).points
+        docs = []
+        for r in results:
+            docs.append({
+                "content": r.payload.get("content"),
+                "file": r.payload.get("file"),
+                "score": getattr(r, "score", None)
+            })
+        return docs
+    except Exception as e:
+        print(f"Error retrieving documents: {e}")
+        return []
 
 def ask_groq(query: str, context: str):
     if not groq_client:
         return "Groq client not configured."
-    from langchain_core.messages import HumanMessage, SystemMessage
-    messages = [
-        SystemMessage(content="You are a helpful assistant. Answer ONLY using context."),
-        SystemMessage(content=f"Context:\n{context}"),
-        HumanMessage(content=f"Question:\n{query}")
-    ]
-    response = groq_client.invoke(messages)
-    return response.content
+    try:
+        from langchain_core.messages import HumanMessage, SystemMessage
+        messages = [
+            SystemMessage(content="You are a helpful assistant. Answer ONLY using context."),
+            SystemMessage(content=f"Context:\n{context}"),
+            HumanMessage(content=f"Question:\n{query}")
+        ]
+        response = groq_client.invoke(messages)
+        return response.content
+    except Exception as e:
+        print(f"Error with Groq API: {e}")
+        return "Error generating response from Groq."
+
+# Input validation helper
+def validate_query(query: str) -> bool:
+    return query and len(query.strip()) > 0 and len(query.strip()) < 1000
 
 # Endpoints
 @app.post("/rag")
-def rag_query(request: QueryRequest):
-    if not request.query.strip():
-        return {"error": "Please enter a question."}
+async def rag_query(request: QueryRequest):
+    # Input validation
+    if not validate_query(request.query):
+        return {"error": "Please enter a valid question (1-1000 characters)."}
     
     docs = retrieve_docs(request.query, request.top_k)
     retrieved_chunks = []
@@ -577,13 +595,17 @@ def rag_query(request: QueryRequest):
     else:
         answer = "Groq not configured. Only showing retrieved context."
 
-    # Save to MongoDB history
-    history_collection.insert_one({
-    "query": request.query,
-    "groq_answer": answer,
-    "retrieved_chunks": retrieved_chunks,
-    "timestamp": datetime.datetime.utcnow()
-    })
+    # Save to MongoDB history with error handling
+    if mongo_client and history_collection:
+        try:
+            history_collection.insert_one({
+                "query": request.query,
+                "groq_answer": answer,
+                "retrieved_chunks": retrieved_chunks,
+                "timestamp": datetime.datetime.utcnow()
+            })
+        except Exception as e:
+            print(f"Error saving to MongoDB: {e}")
     
     return {
         "retrieved_chunks": retrieved_chunks,
@@ -591,6 +613,12 @@ def rag_query(request: QueryRequest):
     }
 
 @app.get("/history")
-def get_history():
-    chats = list(history_collection.find({}, {"_id":0}).sort("timestamp", 1))  # chronological
-    return chats
+async def get_history():
+    if not mongo_client or not history_collection:
+        return []
+    try:
+        chats = list(history_collection.find({}, {"_id":0}).sort("timestamp", 1))  # chronological
+        return chats
+    except Exception as e:
+        print(f"Error retrieving history from MongoDB: {e}")
+        return []
