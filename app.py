@@ -477,9 +477,10 @@
 
 
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.security import APIKeyHeader
+from pydantic import BaseModel, Field, validator
 import os, datetime
 from sentence_transformers import SentenceTransformer
 from qdrant_client import QdrantClient
@@ -487,6 +488,8 @@ from typing import List
 from langchain_groq import ChatGroq
 from dotenv import load_dotenv
 from pymongo import MongoClient
+import time
+from collections import defaultdict
 
 # Load environment variables
 load_dotenv()
@@ -498,6 +501,15 @@ COLLECTION_NAME = os.getenv("QDRANT_COLLECTION", "documents")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", None)
 MONGO_URI = os.getenv("MONGODB_URI")
+# CORS configuration from environment variables
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",")
+
+# Rate limiting configuration
+RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "10"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))  # in seconds
+
+# Simple in-memory rate limiting (in production, use Redis or similar)
+rate_limit_storage = defaultdict(list)
 
 # Load resources
 model = SentenceTransformer(EMBED_MODEL)
@@ -515,19 +527,46 @@ except Exception as e:
     history_collection = None
 
 # FastAPI app
-app = FastAPI()
+app = FastAPI(title="AI Knowledge Assistant API", description="RAG-based API for document querying and chat history")
+
+# Configure CORS with environment variables
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:8000", "http://127.0.0.1:8000"],  # Restricted for security
+    allow_origins=ALLOWED_ORIGINS,  # Configurable via environment variables
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# Rate limiting dependency
+def rate_limit(client_ip: str = "127.0.0.1"):
+    now = time.time()
+    client_requests = rate_limit_storage[client_ip]
+    
+    # Remove requests outside the time window
+    client_requests[:] = [req_time for req_time in client_requests if now - req_time < RATE_LIMIT_WINDOW]
+    
+    # Check if limit exceeded
+    if len(client_requests) >= RATE_LIMIT_REQUESTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Rate limit exceeded. Maximum {RATE_LIMIT_REQUESTS} requests per {RATE_LIMIT_WINDOW} seconds."
+        )
+    
+    # Record this request
+    client_requests.append(now)
+    return True
+
 # Models
 class QueryRequest(BaseModel):
-    query: str
-    top_k: int = 5
+    query: str = Field(..., min_length=1, max_length=1000, description="Query string for document search")
+    top_k: int = Field(5, ge=1, le=20, description="Number of top results to return (1-20)")
+    
+    @validator('query')
+    def validate_query(cls, v):
+        if not v or not v.strip():
+            raise ValueError('Query cannot be empty')
+        return v.strip()
 
 class HistoryItem(BaseModel):
     query: str
@@ -567,16 +606,15 @@ def ask_groq(query: str, context: str):
         print(f"Error with Groq API: {e}")
         return "Error generating response from Groq."
 
-# Input validation helper
-def validate_query(query: str) -> bool:
-    return query and len(query.strip()) > 0 and len(query.strip()) < 1000
+# Input validation is now handled by Pydantic model validation
 
 # Endpoints
-@app.post("/rag")
+@app.post("/rag", description="Submit a query to retrieve relevant document chunks and generate an answer")
 async def rag_query(request: QueryRequest):
-    # Input validation
-    if not validate_query(request.query):
-        return {"error": "Please enter a valid question (1-1000 characters)."}
+    # Rate limiting check
+    # In a real implementation, you'd get the client IP from the request
+    # For now, we'll use a placeholder
+    rate_limit("127.0.0.1")
     
     docs = retrieve_docs(request.query, request.top_k)
     retrieved_chunks = []
@@ -606,13 +644,19 @@ async def rag_query(request: QueryRequest):
             })
         except Exception as e:
             print(f"Error saving to MongoDB: {e}")
+            # Log the error for debugging
+            import traceback
+            traceback.print_exc()
+            # Don't fail the request if we can't save to history
+    else:
+        print("MongoDB not configured or connection failed. Skipping history save.")
     
     return {
         "retrieved_chunks": retrieved_chunks,
         "groq_answer": answer
     }
 
-@app.get("/history")
+@app.get("/history", description="Retrieve chat history")
 async def get_history():
     if not mongo_client or not history_collection:
         return []
@@ -621,4 +665,7 @@ async def get_history():
         return chats
     except Exception as e:
         print(f"Error retrieving history from MongoDB: {e}")
-        return []
+        # Log the error for debugging
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Error retrieving chat history")
